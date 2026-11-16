@@ -5751,7 +5751,7 @@ export class AccountManager {
     if (incumbent) {
       this.providerCursors.set(providerOf(best), best.index);
       this._beginRamp(best);
-      console.log(`[TeamClaude] Account "${best.name}" session quota reset and weekly expires sooner — its provider's traffic switches to it`);
+      console.log(`[TeamClaude] Account "${safeLine(best.name, 64)}" session quota reset and weekly expires sooner — its provider's traffic switches to it`);
       return;
     }
     // Aiming, like every other cursor move: the reading was taken before this

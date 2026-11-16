@@ -236,3 +236,30 @@ for (const [path, body, expected] of [
     }
   });
 }
+
+// v1.1.30 (#682) moves only the provider's cursor when the session-reset switch
+// meets another provider's manual choice, with a line of its own.
+test('the session-reset switch of a provider cursor does not split on an account name', async () => {
+  const day = 24 * HOUR;
+  const now = Date.now();
+  const oauth = (name, extra = {}) => ({ name, type: 'oauth', accessToken: 't-' + name.length, refreshToken: 'r', expiresAt: now + HOUR, ...extra });
+  const am = new AccountManager([
+    oauth('claude-a1', { accountUuid: 'u1' }),
+    oauth('claude-a2', { accountUuid: 'u2' }),
+    oauth('codex-c1', { provider: 'codex', accountId: 'i1' }),
+    oauth(`codex-c2\n${MARK} d`, { provider: 'codex', accountId: 'i2' }),
+  ], 0.98);
+  const [a1, a2, c1, c2] = am.accounts;
+  Object.assign(a1.quota, { unified7d: 0.3, unified7dReset: now + 5 * day, unified5h: 0.1, unified5hReset: now + HOUR });
+  Object.assign(a2.quota, { unified7d: 0.1, unified7dReset: now + 6 * day, unified5h: 0.1, unified5hReset: now + HOUR });
+  Object.assign(c1.quota, { unified7d: 0.3, unified7dReset: now + 6 * day, unified5h: 0.1, unified5hReset: now + HOUR });
+  Object.assign(c2.quota, { unified7d: 0.3, unified7dReset: now + 1 * day, unified5h: 0.1, unified5hReset: now + HOUR });
+  const lines = await captured(() => {
+    am._setCurrent(c1);
+    am.getActiveAccount(null, 'gpt-5', null, null, 'codex');
+    am.setCurrentAccount(a1.index);
+    Object.assign(c2.quota, { unified5h: 0.5, unified5hReset: now - 1000 }); // its five-hour window rolls
+    am.refreshExpiredQuotas();
+  });
+  assertNotSplit(lines, "its provider's traffic switches to it");
+});
