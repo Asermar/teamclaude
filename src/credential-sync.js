@@ -1308,6 +1308,15 @@ export class CredentialSync {
           // not land on one. Unreadable, it is written as before.
           try {
             stored = rowOf(await this.api('GET', `User/Credential/${row.id}`));
+            // Fork-only (no-duena-relee): cached BEFORE the check below, on
+            // purpose, even when the row turns out to be another account's.
+            // The renewed token still reaches onLocalTokens, which decides from
+            // the cache (_rowFor, then _isRowOf): with the foreign row cached it
+            // sees it and writes nothing; checked first and left out, the cache
+            // would keep the stale copy of this account's row and onLocalTokens
+            // would PATCH the token over the other account's. The
+            // error_credential_locked wait checks before it caches because it
+            // renewed nothing: no token follows it to onLocalTokens.
             this.rows.set(stored.key, stored);
           } catch { /* written over the row the lock returned */ }
           // Fork-only (no-duena-relee): read again, the row may hold another
