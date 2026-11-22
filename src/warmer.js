@@ -470,7 +470,7 @@ export class Warmer {
 
   /** @param {Record<string, any>} account @param {string} reason */
   _logDroppedDeferral(account, reason) {
-    this.log(`[TeamClaude] Keep-warm dropped the delayed warm-up of "${account.name}" (${reason})`);
+    this.log(`[TeamClaude] Keep-warm dropped the delayed warm-up of "${safeLine(account.name, 64)}" (${reason})`);
   }
 
   /** Cancel the delayed warm-ups, logging each as dropped for `reason`.

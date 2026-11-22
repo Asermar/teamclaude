@@ -5,6 +5,7 @@ import { spawnServer } from '../test-helpers/spawn-server.js';
 import { AccountManager } from '../src/account-manager.js';
 import { createProxyServer } from '../src/server.js';
 import { setUpstreamProxy, resolveUpstreamProxy, resetUpstreamProxy } from '../src/upstream-proxy.js';
+import { Warmer } from '../src/warmer.js';
 
 // A headless daemon's console is its journal, one entry per line. An account
 // name is free text from the config, so a name carrying a newline would split
@@ -262,4 +263,33 @@ test('the session-reset switch of a provider cursor does not split on an account
     am.refreshExpiredQuotas();
   });
   assertNotSplit(lines, "its provider's traffic switches to it");
+});
+
+// v1.1.31 (#734) logs each delayed warm-up that ends unsent. The fixture is
+// upstream's (test/warmer.test.js, delayedWarmups): the account resets within
+// two minutes of the 07:30 slot and is delayed; stopping keep-warm drops it.
+test('the dropped delayed warm-up line does not split on an account name', async () => {
+  const name = `near\n${MARK} w`;
+  const am = new AccountManager([{ name, type: 'oauth', accessToken: 't', refreshToken: 'r', expiresAt: Date.now() + HOUR }], 0.98);
+  am.accounts[0].quota.unified5hReset = Date.parse('2030-09-01T07:31:00.001Z');
+  let now = Date.parse('2030-09-01T07:29:00.000Z');
+  const timers = [];
+  const lines = [];
+  const warmer = new Warmer(am, {
+    intervalMs: 0, port: 3456, apiKey: 'tc-key', spawnFn: async () => 0,
+    schedule: { mode: 'rolling', resetTime: '15:30', timezone: 'Europe/Moscow', anchorResetAt: '2030-09-01T12:30:00.000Z' },
+    nowFn: () => now,
+    setTimeoutFn: (fn, delay) => { const timer = { fn, delay, unref() {} }; timers.push(timer); return timer; },
+    clearTimeoutFn: () => {},
+    log: line => lines.push(line),
+  });
+  warmer.start();
+  now = Date.parse('2030-09-01T07:30:00.001Z');
+  await timers[0].fn();
+  const deferred = timers.find(timer => timer.delay === 70_000);
+  assert.ok(deferred, 'the warm-up is delayed');
+  warmer.stop();
+  now = Date.parse('2030-09-01T07:31:10.001Z');
+  await deferred.fn();
+  assertNotSplit(lines, 'Keep-warm dropped the delayed warm-up');
 });
