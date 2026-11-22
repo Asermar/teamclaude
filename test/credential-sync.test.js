@@ -2292,6 +2292,29 @@ test('a removal that already sees another account\'s row under its key does not 
   assert.deepEqual(locks, []);
 });
 
+// v1.1.31 (#726) reads a long-lived account's row by its key alone; the check
+// above follows that read. With no sync key of its own, what the check asks of
+// it is the key's own fit, which another identity's row fails.
+test('a long-lived account removed here does not lock or tombstone another account\'s row under its identity\'s key', async () => {
+  const store = makeStore();
+  store.put(syncKeyFor(claude('a')), foreignBlob(T0 + 16 * H));
+  const before = store.byKey(syncKeyFor(claude('a'))).Data;
+  const { sync, am, settled, logs } = setup([claude('a', { accessToken: 'at-a-year', refreshToken: undefined, longLived: true, expiresAt: T0 + 300 * 24 * H })], { store });
+  await sync.sync('start');
+  assert.equal(am.accounts[0].longLived, true);
+  const locks = [];
+  sync.api = async (method, path, params, opts) => {
+    if (path.endsWith(':lock')) locks.push(path);
+    return store.api(method, path, params, opts);
+  };
+  am.removeAccount(0);
+  assert.deepEqual(await settled(), [false]);
+  assert.deepEqual(locks, [], 'not locked');
+  assert.equal(store.byKey(syncKeyFor(claude('a'))).Data, before, 'no tombstone written');
+  assert.equal(sync.pendingRemovals.size, 0, 'settled');
+  assert.ok(logs.some((l) => /row to mark removed for "a" holds another account's tokens/.test(l)), logs.join('\n'));
+});
+
 test('a removal whose lock returns another account\'s row under its key writes no tombstone, and releases the lock', async () => {
   const { sync, am, store, settled, logs } = setup([claude('a')]);
   await sync.sync();
