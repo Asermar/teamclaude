@@ -43,6 +43,7 @@ import { ResetCreditRedeemer } from './codex-reset-credits.js';
 import { redeemPolicyWarnings } from './codex-reset-policy.js';
 import { ClaudeResetRedeemer } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
+import { createDashboardLogin } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
 import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-schedule.js';
 import { TUI, ACCOUNT_SORTS } from './tui.js';
@@ -1092,6 +1093,15 @@ async function serverCommand() {
   const drain = createDrainState();
   // The resets routes: the same reads and claims as the TUI's resets panel.
   hooks.resetActions = resetActions;
+  // The sign-in routes behind the dashboard's Add account control: the TUI
+  // panel's own path (loginAccount above) with the page in the panel's place.
+  // No loopback listener, since the browser is on another machine; the same
+  // upsert, which throws instead of exiting and leaves the reload to us.
+  hooks.dashboardLogin = createDashboardLogin({
+    startLogin: startOAuthLogin,
+    upsert: (/** @type {Record<string, any>} */ tokens) => upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false }),
+    reload: reloadAccounts,
+  });
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, drain, usageStore });
   // Said once, at start: a value that is set but cannot turn the drain on would otherwise
   // leave SIGTERM stopping at once with nothing to say why.
@@ -3613,7 +3623,9 @@ Environment:
                       accountUuid/orgUuid, or a display name/email:
                         TC_ACCT=me@example.com teamclaude run
                       A comma list of API-key accounts (TC_ACCT=a,b,c) moves
-                      along the list when billing refuses the current one.
+                      along the list when billing refuses the current one; a
+                      list of subscriptions keeps the session to them, in
+                      order, moving on when one's quota is spent.
                       Prefer a UUID for anything scripted: display names are
                       rewritten when an email gains a second org. Read by 'run'
                       and 'env', then removed from the environment so it never
@@ -3765,7 +3777,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   if (!name && profile?.email) {
     name = profile.email;
     const tier = profile.hasClaudeMax ? 'Max' : profile.hasClaudePro ? 'Pro' : null;
-    if (tier) console.log(`Detected Claude ${tier} account: ${profile.email}`);
+    if (tier) console.log(`Detected Claude ${tier} account: ${safeLine(profile.email, 64)}`);
   }
   // The login or import that produced `creds` ran between the caller's config
   // load and this save — a browser flow can take minutes — and a running server
@@ -3836,7 +3848,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       outcome = { action: 'updated', name: prev.name };
       namesake = longLived && userNamed && prev.name !== name && config.accounts.some((/** @type {Record<string, any>} */ a, /** @type {number} */ i) => i !== idx && a.name === name);
       if (storeRouting && !routing) delete config.accounts[idx].routing; // --routing none
-      console.log(`Updated account "${prev.name}"`);
+      console.log(`Updated account "${safeLine(prev.name, 64)}"`);
       if (!storeRouting) noteUnusedRouting(prev, routing);
     } else {
       // Not under the name it was given, or its profile's email, when an
@@ -3862,7 +3874,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       }
       config.accounts.push(account);
       outcome = { action: 'added', name: account.name };
-      console.log(`Added account "${account.name}"`);
+      console.log(`Added account "${safeLine(account.name, 64)}"`);
     }
     signedIn = config.accounts[idx >= 0 ? idx : config.accounts.length - 1];
   }).catch((/** @type {any} */ err) => {
