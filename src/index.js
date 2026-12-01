@@ -3777,7 +3777,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   if (!name && profile?.email) {
     name = profile.email;
     const tier = profile.hasClaudeMax ? 'Max' : profile.hasClaudePro ? 'Pro' : null;
-    if (tier) console.log(`Detected Claude ${tier} account: ${profile.email}`);
+    if (tier) console.log(`Detected Claude ${tier} account: ${safeLine(profile.email, 64)}`);
   }
   // The login or import that produced `creds` ran between the caller's config
   // load and this save — a browser flow can take minutes — and a running server
@@ -3848,7 +3848,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       outcome = { action: 'updated', name: prev.name };
       namesake = longLived && userNamed && prev.name !== name && config.accounts.some((/** @type {Record<string, any>} */ a, /** @type {number} */ i) => i !== idx && a.name === name);
       if (storeRouting && !routing) delete config.accounts[idx].routing; // --routing none
-      console.log(`Updated account "${prev.name}"`);
+      console.log(`Updated account "${safeLine(prev.name, 64)}"`);
       if (!storeRouting) noteUnusedRouting(prev, routing);
     } else {
       // Not under the name it was given, or its profile's email, when an
@@ -3874,7 +3874,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       }
       config.accounts.push(account);
       outcome = { action: 'added', name: account.name };
-      console.log(`Added account "${account.name}"`);
+      console.log(`Added account "${safeLine(account.name, 64)}"`);
     }
     signedIn = config.accounts[idx >= 0 ? idx : config.accounts.length - 1];
   }).catch((/** @type {any} */ err) => {
