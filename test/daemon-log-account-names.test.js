@@ -293,3 +293,55 @@ test('the dropped delayed warm-up line does not split on an account name', async
   await deferred.fn();
   assertNotSplit(lines, 'Keep-warm dropped the delayed warm-up');
 });
+
+// v1.1.34 (#820) adds a pass retry to the in-stream failover: once its hops are
+// spent, a refusal reported inside a 200 stream waits and goes around again.
+// It runs only with `streamFailover.retries` above 0, which the default is not.
+// The fixture is upstream's (test/stream-failure-failover.test.js, "retries a
+// fleet of one"): one Codex account refuses the first pass and answers the
+// second, so the retry line is reached with no hop line before it.
+test('the in-stream retry line does not split on an account name', async (t) => {
+  const prevHold = process.env.TEAMCLAUDE_STREAM_PEEK_HOLD_MS;
+  process.env.TEAMCLAUDE_STREAM_PEEK_HOLD_MS = '3600000';
+  t.after(() => {
+    if (prevHold === undefined) delete process.env.TEAMCLAUDE_STREAM_PEEK_HOLD_MS;
+    else process.env.TEAMCLAUDE_STREAM_PEEK_HOLD_MS = prevHold;
+  });
+  const failure = { code: 'server_is_overloaded', message: 'Selected model is at capacity.' };
+  const frame = (e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
+  const created = { type: 'response.created', sequence_number: 0, response: { id: 'r', object: 'response', status: 'in_progress', usage: null } };
+  const refused = [created,
+    { type: 'error', sequence_number: 1, error: failure },
+    { type: 'response.failed', sequence_number: 2, response: { id: 'r', object: 'response', status: 'failed', error: failure, usage: null } }];
+  const answered = [created,
+    { type: 'response.output_text.delta', sequence_number: 1, delta: 'hi' },
+    { type: 'response.completed', sequence_number: 2, response: { id: 'r', object: 'response', status: 'completed', usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } }];
+  let attempts = 0;
+  const upstream = http.createServer(async (req, res) => {
+    for await (const c of req) void c;
+    attempts++;
+    res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    res.end((attempts < 2 ? refused : answered).map(frame).join(''));
+  });
+  const upstreamPort = await listen(upstream);
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const am = new AccountManager([{
+    name: `codex:one\n${MARK} s`, type: 'oauth', provider: 'codex', accountId: 'acct-one',
+    accessToken: 't-one', refreshToken: 'r', expiresAt: Date.now() + HOUR,
+    upstream: `http://127.0.0.1:${upstreamPort}`,
+  }], 0.98);
+  const proxy = createProxyServer(am, { proxy: {}, streamFailover: { retries: 1, retryDelaySeconds: 0.02 } });
+  const proxyPort = await listen(proxy);
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  const lines = await captured(async () => {
+    const res = await fetch(`http://127.0.0.1:${proxyPort}/backend-api/codex/responses`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'session-id': 'sess-retry-line' },
+      body: JSON.stringify({ model: 'gpt-5.6-sol', input: [], stream: true }),
+      signal: AbortSignal.timeout(20_000),
+    });
+    await res.text();
+  });
+  assert.equal(attempts, 2, 'the pass was retried on the same account');
+  assertNotSplit(lines, 'with its hops spent');
+});

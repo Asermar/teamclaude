@@ -6042,7 +6042,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           await peeked.cancel();
           ctx.streamFailureRetries = retries + 1;
           ctx.streamFailureHops = 0;
-          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${account.name}" (${peeked.failureCode}) with its hops spent — retrying in ${policy.retryDelayMs / 1000}s (retry ${retries + 1} of ${policy.retries})`);
+          console.log(`[TeamClaude] Stream failed inside a ${upstreamRes.status} on "${safeLine(account.name, 64)}" (${peeked.failureCode}) with its hops spent — retrying in ${policy.retryDelayMs / 1000}s (retry ${retries + 1} of ${policy.retries})`);
           await waitForRetry(policy.retryDelayMs, ctx.signal);
           if (clientGone(res)) { ctx.abandoned = true; return; }
           // The accounts this pass spent are what the wait was for. Like a
