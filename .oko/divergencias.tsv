@@ -1,4 +1,4 @@
-# Inventario de lo que este fork (rama okodex) lleva y upstream (KarpelesLab/teamclaude) no.
+# Inventario de lo que este fork (rama `develop`) lleva y upstream (KarpelesLab/teamclaude) no.
 #
 # Mismo formato que el de fs-claude-plugin (.oko/divergencias.tsv), que es el que lee
 # claude-dist (mod/plugins.sh, FORK_INVENTARIO_REL): así un evaluador puede cruzarlo con
@@ -6,7 +6,7 @@
 #
 # Sólo se declara lo que no se puede deducir: el PR y NUESTRA decisión. El estado del PR es
 # observable en GitHub y no se copia. La unidad es la DIVERGENCIA, no el commit: la unión
-# de la columna `commits` tiene que cubrir los commits no-merge de `upstream..okodex`. Los
+# de la columna `commits` tiene que cubrir los commits no-merge de `upstream..develop`. Los
 # merges están exentos, y también un commit que sólo toque `.oko/` (entrada oko-inventario).
 # Excepción explícita: 8cffe28, que sólo añade `.okoflow` (el repo se declara fork de
 # contribución en OkoFlow). Es del flujo de ramas, no una divergencia de código, y no se
