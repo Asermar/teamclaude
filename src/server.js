@@ -10,7 +10,9 @@ import { patchAccountUuid } from './account-uuid-rewrite.js';
 import { sanitizeToolPairs } from './tool-pair-sanitize.js';
 import { sanitizeCacheControl, cacheControlSubfieldsToStrip } from './cache-control-sanitize.js';
 import { sanitizeContentBlocks, contentBlockTypesToStrip } from './content-block-sanitize.js';
-import { sanitizeTools, toolPrefixesToStrip, stripToolBetas } from './tool-sanitize.js';
+import { sanitizeTools, toolPrefixesToStrip, stripToolBetas, stripsAdvisorTool } from './tool-sanitize.js';
+import { betaPrefixesFor, stripBetas } from './beta-sanitize.js';
+import { resolveModelFallback, modelFallbackFor, modelFallbackStateFor, modelFallbackHeader, modelFallbackStatus, fallbackBody, lastResortKeepsOwnModel, mayHoldUnboundThinking, bindingBody, THINKING_BINDING_BETA } from './model-fallback.js';
 import { parseRequestModel, parseAdvisorModel, refreshHeldUntil } from './account-manager.js';
 import { isTokenExpired } from './oauth.js';
 import { TopLevelFieldFinder, familyLabel, modelFamily, modelGlobMatches, parseRequestEffort, parseRequestStream } from './model.js';
@@ -22,7 +24,7 @@ import { applyAuthHeaders, upstreamFor, rewritesBody, defaultHeadersTimeoutFor, 
 import { matchAccounts } from './identity.js';
 import { tunnelTls } from './sx.js';
 import { createEgressGuard } from './egress-guard.js';
-import { createDrainState, DRAIN_RETRY_AFTER_SECONDS } from './drain.js';
+import { createDrainState, DRAIN_RETRY_AFTER_SECONDS, DRAIN_ERROR_TYPE } from './drain.js';
 import { resolveCompactBeforeSwitch, decideCompactBeforeSwitch, promptTooLongBody } from './compact-before-switch.js';
 import { isRoutingFailure, describeRouting } from './account-routing.js';
 import { safeLine } from './safe-text.js';
@@ -1073,6 +1075,9 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           });
         }
         const extra = hooks.getStatusExtra?.() || {};
+        // The `modelFallback` rules and whether each is in use right now, so a
+        // reader can tell a family that is being served as another model.
+        status.modelFallback = modelFallbackStatus(resolveModelFallback(config), modelFallbackStateFor(accountManager));
         res.writeHead(200, { 'Content-Type': 'application/json' });
         // Counters only: how full the upstream admission gate is (see
         // upstream-fetch.js), never which origins or requests.
@@ -2288,7 +2293,7 @@ export function relayHttpForward(req, res, stripOverage = false, /** @type {Reco
 const CLIENT_CREDENTIAL_PATHS = [
   '/api/auth/trusted_devices/',
   '/v1/privacy-consents/',
-  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
+  '/v1/code/', '/api/oauth/', '/api/frame/', '/api/artifacts/', '/v1/pages/', '/v1/mcp_servers/', '/v1/environments/', '/v1/sessions/', '/v2/session_ingress/', '/v2/ccr-sessions/',
 ];
 
 // Bootstrap, policy, feature flags and registry access belong to the client
@@ -2517,7 +2522,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
         res.end(JSON.stringify({
           type: 'error',
           error: {
-            type: 'overloaded_error',
+            type: DRAIN_ERROR_TYPE,
             message: 'The proxy is draining (shutting down or in maintenance). Retry shortly.',
             details: { error_code: 'draining' },
           },
@@ -2873,7 +2878,7 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
       // retries and holds of this request keep them, and a reload applies to
       // subsequent requests. `tried` and `reauthed` collect accounts, not
       // indices (indicesOf).
-      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
+      const ctx = { account: null, callerRequestId: callerId, status: null, attempt: 0, tried: new Set(), reauthed: new Set(), model, advisorModel, streamRequested: parseRequestStream(body), fleetMessageThreads: config?.messageThreads === true, pinnedIndex, pinnedAccount, unknownPin, pinChain: pinChainAccounts, pinList: pinChainAccounts.length ? [pinnedAccount, ...pinChainAccounts] : null, provider, holdBudgetMs: holdMs, pinKey, onMessage, client, delivered: false, abandoned: false, onUsage: usageRecorder.onUsage, stripHeaders, stripOverage: shouldStripOverageHeaders(config), synthesizeQuota: shouldSynthesizeQuotaHeaders(config), poolQuota: shouldPoolQuotaHeaders(config), logLevel: resolveLogLevel(config), logMaxBodyBytes: resolveLogMaxBodyBytes(config), streamFailover: resolveStreamFailover(config), modelFallback: { rules: resolveModelFallback(config), state: modelFallbackStateFor(accountManager) }, cacheUsage: /** @type {Record<string, any>|null} */ (null), errorType: /** @type {string|null} */ (null), upstreamRequestId: /** @type {string|null} */ (null), usage };
       // Hold the session "in flight" across the WHOLE request (incl. retries and
       // a multi-minute streaming completion) so it stays counted as active and
       // never expires mid-request.
@@ -3180,6 +3185,167 @@ function waitForRetry(ms, signal) {
   });
 }
 
+/**
+ * Move a request to its family's fallback model when `modelFallback` says so
+ * (see model-fallback.js): returns the body naming that model, with ctx.model
+ * following it and ctx.fallbackFrom keeping the model the client asked for, or
+ * null when the request stays as it is. Once per request.
+ * @param {Record<string, any>} ctx
+ * @param {Buffer} body
+ * @param {Record<string, any>} accountManager
+ * @param {{ poolDry?: boolean }} [opts]
+ * @returns {Buffer|null}
+ */
+function takeModelFallback(ctx, body, accountManager, opts) {
+  const fallback = ctx.modelFallback;
+  if (!fallback?.rules.size || ctx.fallbackFrom) return null;
+  // Nor for a request a last-resort account is about to serve on its own model
+  // (restoreOwnModel), for as long as one can: once the reserve has turned the
+  // family away as well, the fallback is all that is left.
+  if (ctx.ownModelKept) {
+    if (lastResortKeepsOwnModel(accountManager, fallback.rules, ctx, ctx.model)) return null;
+    ctx.ownModelKept = false;
+  }
+  const hit = modelFallbackFor(accountManager, fallback.rules, fallback.state, ctx, opts);
+  if (!hit) return null;
+  const ownAdvisor = modelFamily(ctx.advisorModel) === hit.family;
+  const moved = fallbackBody(body, ctx.model, hit.to, {
+    advisorFamily: ownAdvisor && fallback.rules.get(hit.family)?.advisor ? hit.family : null,
+  });
+  // Not a JSON body naming the model: nothing to move.
+  if (!moved) return null;
+  fallback.state.enter(ctx.pinKey, hit.family, hit.to);
+  // What the client sent, for a last-resort account that serves the family
+  // itself (restoreOwnModel). The client's own buffer, not a copy.
+  ctx.fallbackOrigin = { body, model: ctx.model, advisorModel: ctx.advisorModel };
+  ctx.fallbackFrom = ctx.model;
+  ctx.model = hit.to;
+  if (moved.advisorMoved) {
+    // `advisor` on the rule: the advisor went to the fallback model too, and
+    // is routed for as that model, which the account serving the request can
+    // serve by definition.
+    ctx.advisorModel = hit.to;
+    ctx.advisorMoved = true;
+  } else if (ownAdvisor) {
+    // An advisor of the family that just ran out no longer picks the account:
+    // required, it would send the request past the accounts whose other models
+    // the fallback is for, to whichever still has that family (a metered key).
+    // It stays in the body, and runs or fails on the account as upstream decides,
+    // as it does for a request whose advisor no account can serve.
+    ctx.advisorModel = null;
+  }
+  return moved.body;
+}
+
+/**
+ * Name one more beta on an outgoing request, keeping the ones it carries.
+ * @param {import('node:http').OutgoingHttpHeaders} headers
+ * @param {string} token
+ */
+function addBeta(headers, token) {
+  const key = Object.keys(headers).find(k => k.toLowerCase() === 'anthropic-beta') || 'anthropic-beta';
+  const current = headers[key];
+  const tokens = (Array.isArray(current) ? current.join(',') : String(current ?? '')).split(',').map(t => t.trim()).filter(Boolean);
+  if (!tokens.includes(token)) tokens.push(token);
+  headers[key] = tokens.join(',');
+}
+
+/**
+ * An attempt's body and headers where an advisor that moves with its request
+ * (`advisor` on a `modelFallback` rule) may have unbound the thinking blocks in
+ * the history: the body asks the API to drop those (bindingBody) and the
+ * headers name the beta that allows it. Returns the body to send, the same
+ * buffer when nothing applies. Exported for tests.
+ * @param {Buffer} sendBody
+ * @param {import('node:http').OutgoingHttpHeaders} headers  the attempt's own, changed in place
+ * @param {Record<string, any>} ctx
+ * @param {Record<string, any>} account
+ * @param {unknown} upstreamUrl  the upstream this attempt goes to
+ * @returns {Buffer}
+ */
+export function bindThinking(sendBody, headers, ctx, account, upstreamUrl) {
+  if (!mayHoldUnboundThinking(ctx.modelFallback?.rules, ctx)) return sendBody;
+  if (!pointsAtAnthropic(upstreamUrl) || stripsAdvisorTool(account)) return sendBody;
+  const bound = bindingBody(sendBody);
+  if (bound !== sendBody) addBeta(headers, THINKING_BINDING_BETA);
+  return bound;
+}
+
+/**
+ * `ownOnLastResort`: a request that moved to its fallback model, and was then
+ * turned away on it too, goes back to the model the client asked for as the
+ * reserve opens, when a last-resort account can serve that model. Returns the
+ * client's own body, or null when the request stays on the fallback.
+ * @param {Record<string, any>} ctx
+ * @param {Record<string, any>} accountManager
+ * @returns {Buffer|null}
+ */
+function restoreOwnModel(ctx, accountManager) {
+  const origin = ctx.fallbackOrigin;
+  if (!origin || !lastResortKeepsOwnModel(accountManager, ctx.modelFallback?.rules, ctx)) return null;
+  ctx.model = origin.model;
+  ctx.advisorModel = origin.advisorModel;
+  ctx.fallbackFrom = null;
+  ctx.fallbackOrigin = null;
+  ctx.advisorMoved = false;
+  // Kept until a wait closes the reserve again (forgetRecoverableFailures):
+  // the arrival check would otherwise move the request straight back.
+  ctx.ownModelKept = true;
+  return origin.body;
+}
+
+/**
+ * The Claude accounts a banked reset could return to service for this request:
+ * the ones whose refusal a reset clears, on the route the request is on. Not a
+ * third-party backend (an Anthropic-shaped account with no Anthropic reset to
+ * spend), a cordoned account (the reset would buy new work it takes none of),
+ * or one this request already tried.
+ * @param {Record<string, any>} accountManager
+ * @param {Record<string, any>} ctx
+ * @param {(account: Record<string, any>) => boolean} [also]
+ * @returns {Record<string, any>[]}
+ */
+function claudeResettable(accountManager, ctx, also = () => true) {
+  return accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
+    providerOf(a) === DEFAULT_PROVIDER && !ctx.tried.has(a) && !a.upstream && !a.cordoned && also(a)
+    // unavailableReason names `quota` ahead of `route`, so an account the
+    // request's model route excludes can read as resettable, and a reset there
+    // clears windows this request may never use.
+    && accountManager._routeAllows(a, ctx.model)
+    && CLAUDE_RESET_CLEARS.has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''));
+}
+
+/**
+ * `resetFirst` on a `modelFallback` rule: a request about to fall back on
+ * arrival first has a banked reset offered that clears its family's own bucket
+ * and nothing else, on the accounts that may serve the family. True when one
+ * landed (or a fresh reading shows an account can serve after all), so the
+ * request keeps its model; null when nothing was offered. Once per request;
+ * only accounts whose last reading shows such a reset are offered, and the
+ * redeemer keeps its own cooldowns, so a fleet with none costs no upstream
+ * call here.
+ * @param {Record<string, any>} ctx
+ * @param {Record<string, any>} accountManager
+ * @param {Record<string, any>} hooks
+ * @returns {Promise<boolean|null>}
+ */
+async function offerFamilyReset(ctx, accountManager, hooks) {
+  const fallback = ctx.modelFallback;
+  if (!fallback?.rules.size || ctx.fallbackFrom || ctx.ownModelKept || ctx.familyResetTried) return null;
+  if (!hooks.redeemClaudeResetForPool || (ctx.provider || DEFAULT_PROVIDER) !== DEFAULT_PROVIDER) return null;
+  const rule = fallback.rules.get(modelFamily(ctx.model));
+  if (!rule?.resetFirst) return null;
+  if (!modelFallbackFor(accountManager, fallback.rules, fallback.state, ctx)) return null;
+  const max = rule.maxPriority ?? Infinity;
+  const accounts = claudeResettable(accountManager, ctx, a => (a.priority || 0) <= max && a.quota?.resetCredits?.fable > 0);
+  if (!accounts.length) return null;
+  ctx.familyResetTried = true;
+  try {
+    const outcome = await hooks.redeemClaudeResetForPool(accounts, { model: ctx.model, familyOnly: true });
+    return !!(outcome?.redeemed || outcome?.available);
+  } catch { return false; /* a failed redemption leaves the request where it was */ }
+}
+
 // Before a hold or an inline wait retries the request, forget the failures that
 // waiting can cure (rate limits, exhaustion, transient faults): they put an
 // account in ctx.tried for this request only. An account upstream refused (a
@@ -3193,6 +3359,7 @@ function waitForRetry(ms, signal) {
  */
 function forgetRecoverableFailures(ctx) {
   ctx.reserveOpen = false;
+  ctx.ownModelKept = false;
   for (const account of [...ctx.tried]) {
     // By account (recordRefusal): a same-named account that was only out of
     // quota is exactly what the wait is for.
@@ -4374,10 +4541,12 @@ export async function peekStreamFailure(stream, bounds = {}) {
   const verdict = { decided: false, failureCode: null };
   const decoder = new TextDecoder();
   const scanner = createSseLineScanner((/** @type {string} */ line) => {
-    if (verdict.decided || !line.startsWith('data: ')) return;
+    if (verdict.decided) return;
+    const payload = sseDataPayload(line);
+    if (payload == null) return;
     /** @type {any} */
     let data;
-    try { data = JSON.parse(line.slice(6)); } catch { verdict.decided = true; return; }
+    try { data = JSON.parse(payload); } catch { verdict.decided = true; return; }
     const type = typeof data?.type === 'string' ? data.type : '';
     if (SSE_UNCOMMITTED_EVENTS.has(type)) return;
     const code = type === 'response.failed' || type === 'error' ? streamFailureCode(data) : null;
@@ -4756,6 +4925,18 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // in, is not followed by one.
   if (ctx.pinnedAccount) ctx.pinnedIndex = ctx.pinnedAccount.index;
   pickFromSubscriptionList(ctx, accountManager);
+  // `modelFallback`, the arrival check: the accounts that may serve this
+  // model's family have none of its quota left, so the request goes out on the
+  // fallback model, and is selected for as a request on that model. Not on a
+  // hop or a credits re-check, which have their account already.
+  if (hop == null && !ctx.creditsRechecked) {
+    // `resetFirst`: a banked reset for the family alone goes ahead of the
+    // fallback. A reset that landed leaves the check below with an account
+    // that can serve the family, so the request keeps its model.
+    if (ctx.modelFallback?.rules.size && await offerFamilyReset(ctx, accountManager, hooks) != null
+        && clientGone(res)) { ctx.abandoned = true; return; }
+    body = takeModelFallback(ctx, body, accountManager) ?? body;
+  }
   if (ctx.pinnedIndex != null && ctx.pinnedIndex < 0) return respondPinGone(res, ctx);
   advancePinPastBilling(ctx, accountManager);
   const pinned = ctx.pinnedIndex != null && !ctx.tried.has(accountManager.accounts[ctx.pinnedIndex])
@@ -4967,20 +5148,17 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const redeemHook = resetProvider === 'codex' ? hooks.redeemCodexResetForPool
       : resetProvider === DEFAULT_PROVIDER ? hooks.redeemClaudeResetForPool : null;
     const clears = resetProvider === 'codex' ? RESET_CLEARS : CLAUDE_RESET_CLEARS;
-    const resettable = redeemHook && !ctx.creditsRechecked && !ctx.resetRedeemTried
-      ? accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
+    const resettable = !redeemHook || ctx.creditsRechecked || ctx.resetRedeemTried ? []
+      : resetProvider === DEFAULT_PROVIDER ? claudeResettable(accountManager, ctx)
+      : accountManager.accounts.filter((/** @type {Record<string, any>} */ a) =>
         providerOf(a) === resetProvider && !ctx.tried.has(a)
-        // A third-party backend is an Anthropic-shaped account with no Anthropic
-        // reset to spend; Codex rows never carry one, so the test is Claude's alone.
-        && !(resetProvider === DEFAULT_PROVIDER && a.upstream)
         // Not a cordoned account: the reset would buy new work it takes none of.
         && !a.cordoned
         // Nor one the request's model route excludes. unavailableReason names
         // `quota` ahead of `route`, so such an account can read as resettable,
         // and a reset there clears windows this request may never use.
         && accountManager._routeAllows(a, ctx.model)
-        && clears.has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''))
-      : [];
+        && clears.has(accountManager.unavailableReason(a, ctx.model, ctx.advisorModel) ?? ''));
     if (resettable.length) {
       // Once per request, whatever it decides: a redemption that reports success
       // but leaves the account unselectable (upstream not yet caught up with its
@@ -5016,7 +5194,24 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         && accountManager.accounts.some((/** @type {Record<string, any>} */ a) => a.afterResets && !a.disabled && !ctx.tried.has(a))) {
       ctx.reserveOpen = true;
       if (clientGone(res)) { ctx.abandoned = true; return; }
-      return forwardRequest(req, res, body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+      // `ownOnLastResort`: a request already on its fallback model goes back
+      // to the one it asked for, for a last-resort account that can serve it.
+      const ownBody = restoreOwnModel(ctx, accountManager);
+      return forwardRequest(req, res, ownBody ?? body, accountManager, upstream, retryCount, hooks, reqId, ctx, logDir, sx, route);
+    }
+
+    // `modelFallback`: no account can serve this model, the redeemer and the
+    // reserve have had their turn, and another model is configured to stand in
+    // for its family. The request is selected again as one on that model; an
+    // account that refused the family a moment ago may be the one to take it.
+    // Before any wait or hold, which would otherwise run to the family's reset.
+    if (!ctx.creditsRechecked) {
+      const fallbackBody = takeModelFallback(ctx, body, accountManager, { poolDry: true });
+      if (fallbackBody) {
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        forgetRecoverableFailures(ctx);
+        return forwardRequest(req, res, fallbackBody, accountManager, upstream, 0, hooks, reqId, ctx, logDir, sx, route);
+      }
     }
 
     // Measured once and used twice: the accounts the message counts and the
@@ -5077,6 +5272,13 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
 
   // Track which account handles this request
   ctx.account = account.name;
+  // Served on its own model: a conversation that had fallen back is back. Not
+  // by a last-resort account, though: the family's quota is still spent, and
+  // the conversation returns to the fallback as soon as an account has that.
+  if (!ctx.fallbackFrom && ctx.pinnedIndex == null && !account.afterResets && ctx.modelFallback?.rules.size) {
+    const family = modelFamily(ctx.model);
+    if (ctx.modelFallback.rules.has(family)) ctx.modelFallback.state.leave(ctx.pinKey, family);
+  }
   // Pin this conversation to the serving account for the model's weekly bucket
   // (for affinity) and keep it "active" in the running-sessions readout. Passive
   // when distribution is off.
@@ -5221,10 +5423,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // Every rewrite below runs inside rewriteRequestBody (exported for tests);
   // Content-Length is refreshed below because the body can shrink.
   let sendBody = rewriteRequestBody(body, account, req.url, req.headers['content-type']);
+  // `advisor` on a `modelFallback` rule moves the advisor with the request, an
+  // edit to `tools` that unbinds the thinking blocks of the turns served with
+  // the other advisor: the API is asked to drop those instead of refusing the
+  // request (bindingBody). Anthropic's own API only: another backend need not
+  // know the setting, and one that strips the advisor is not sent it either.
+  if (!localEndpoint) sendBody = bindThinking(sendBody, headers, ctx, account, upstreamFor(account, upstream));
   // The beta that enables a tool the account strips (`tools.advisor` →
   // `advisor-tool-…`) goes with it: the account never runs that tool, and a
   // backend that lacks the tool can refuse its beta as well.
   if (rewritesBody(account)) stripToolBetas(headers, toolPrefixesToStrip(account.stripRequestFields));
+  // So do the betas the account's upstream refuses: `oauth-…` on an API-key
+  // account, whose request no longer carries the client's OAuth token, and
+  // the account's own `beta.<prefix>` entries (beta-sanitize.js).
+  if (rewritesBody(account)) stripBetas(headers, betaPrefixesFor(account));
   // The model this attempt names upstream after the account's modelMap, read
   // now so a reload during the reply cannot change what it is priced at.
   ctx.sentModel = typeof ctx.model === 'string' && account.modelMap && Object.hasOwn(account.modelMap, ctx.model) && typeof account.modelMap[ctx.model] === 'string'
@@ -5232,7 +5444,11 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
   // If the body changed length (sanitize, model rewrite, or field strip), update
   // Content-Length so the upstream doesn't receive a mismatched framing and
   // truncate or stall.
-  if (sendBody !== body) headers['content-length'] = String(sendBody.length);
+  // A model fallback rewrote `body` itself, so the client's own length is stale
+  // whatever this attempt changed.
+  // `body` is the client's own again after restoreOwnModel, whose length the
+  // header already states; any other change is caught by the first test.
+  if (sendBody !== body || ctx.fallbackFrom) headers['content-length'] = String(sendBody.length);
 
   // Streaming request log, opened lazily on the first terminal outcome (a
   // pure-429-then-retry attempt writes no file, matching prior behavior). The
@@ -5450,7 +5666,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       && upstreamRes.headers.get('x-should-retry')?.trim().toLowerCase() === 'false';
     // This refusal is about the request, even if it carries incidental quota
     // headers. Do not store those headers as an account-wide quota verdict.
-    if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, upstreamRes.status);
+    if (!nonRetryable429) accountManager.updateQuota(account.index, rateLimitHeaders, ctx.model, upstreamRes.status, { movedFrom: ctx.fallbackFrom });
 
     // Any response at all came back through the account's routing proxy.
     accountManager.clearRoutingFailed(account.index);
@@ -5562,6 +5778,20 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       }
 
       retryAfter = Math.min(Math.max(retryAfter, 1), 300);
+
+      // `ownOnLastResort`: a last-resort account that rate-limits the family it
+      // was kept on sits that family out for the hold (a backend that limits
+      // each model apart, as Amazon Bedrock does), and the request is selected
+      // for again: with the family unavailable there, the rule moves it to the
+      // fallback model, which the same account may serve. Not a pause and not a
+      // hop: the account is fine for its other models, and nothing is left to
+      // hop to once the reserve is what serves.
+      if (account.afterResets && ctx.pinnedIndex == null && !ctx.fallbackFrom && !creditsRecheck && retryCount < maxRetries
+          && ctx.modelFallback?.rules.get(modelFamily(ctx.model))?.ownOnLastResort) {
+        accountManager.throttleFamily(account.index, ctx.model, retryAfter);
+        if (clientGone(res)) { ctx.abandoned = true; return; }
+        return forwardRequest(req, res, body, accountManager, upstream, retryCount + 1, hooks, reqId, ctx, logDir, sx, route);
+      }
 
       // sx.org failover: 429s are IP-based, so retry via the proxy's egress IP.
       // 'always' is already on sx; '429' switches direct→sx now and skips the
@@ -6096,6 +6326,9 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       if (pool) poolQuotaHeaders(responseHeaders, pool);
     }
 
+    // The response's `model` is the fallback's; this says what was asked for.
+    if (ctx.fallbackFrom) responseHeaders['x-teamclaude-model-fallback'] = modelFallbackHeader(ctx.fallbackFrom, ctx.model);
+
     res.writeHead(upstreamRes.status, responseHeaders);
 
     // The catch block's retry is guarded by `!res.headersSent`, so a stay
@@ -6603,6 +6836,20 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
 // is mostly text deltas, and the settled figures arrive on one event near the end
 // with no header or marker to find it by.
 //
+/**
+ * The value of an SSE `data:` line, or null for any other line. The space after
+ * the colon is optional in the SSE format and only one is stripped: Anthropic
+ * writes `data: {…}`, but an Anthropic-compatible backend may write `data:{…}`
+ * (Kimi does), and its usage and in-band failures must read the same.
+ * Exported for tests.
+ * @param {string} line
+ * @returns {string|null}
+ */
+export function sseDataPayload(line) {
+  if (!line.startsWith('data:')) return null;
+  return line.charCodeAt(5) === 32 ? line.slice(6) : line.slice(5);
+}
+
 // Reads one `data:` line. Both dialects carry exactly one per event, so a line
 // is an event for this purpose, and the scanner above never has to hold more.
 /**
@@ -6616,10 +6863,11 @@ export function createSseLineScanner(onLine, maxChars = SSE_MAX_LINE_CHARS) {
  * @param {{failed: string|null}|null} [outcome] this stream's first reported failure, set once
  */
 function parseSSEDataLine(line, account, accountManager, onUsage = null, merged = null, responsesTurn = null, onMessage = null, outcome = null) {
-  if (!line.startsWith('data: ')) return;
+  const payload = sseDataPayload(line);
+  if (payload == null) return;
 
   try {
-    const data = JSON.parse(line.slice(6));
+    const data = JSON.parse(payload);
     // Either dialect's own failure report, kept apart from the hop decision
     // (peekStreamFailure): any failure counts here, not only the codes worth a
     // hop, and wherever in the stream it arrives.
@@ -6947,7 +7195,10 @@ function blockingResets(accountManager, account, model, advisorModel) {
     account.credentialRejectedUntil, account.billingRejectedUntil,
     accountManager.familyRefusal(account, model ?? null)?.until, accountManager.familyRefusal(account, advisorModel ?? null)?.until];
 
-  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h')) {
+  // Each threshold is the one that applies to this account (its own
+  // `switchThreshold` where it sets one), as the gate reads it: an account held
+  // at a threshold below the fleet's is held to that window's reset too.
+  if (q.unified5h != null && q.unified5h >= accountManager.thresholdFor('unified5h', account)) {
     resets.push(q.unified5hReset);
   }
 
@@ -6961,7 +7212,7 @@ function blockingResets(accountManager, account, model, advisorModel) {
   // reason: naming the family reset beside a block the shared weekly produced
   // tells the operator a week-long wait clears tomorrow.
   const bucket = accountManager._weeklyBucketFor(model);
-  const weeklyThreshold = accountManager.thresholdFor(bucket);
+  const weeklyThreshold = accountManager.thresholdFor(bucket, account);
   const weekly = accountManager._governingWeekly(account, model);
   if (weekly != null && weekly >= weeklyThreshold) {
     if (q[bucket] != null && q[bucket] >= weeklyThreshold) resets.push(q[`${bucket}Reset`]);
@@ -6980,10 +7231,23 @@ function blockingResets(accountManager, account, model, advisorModel) {
     ? 1 - q.tokensRemaining / q.tokensLimit : null;
   const requests = q.requestsLimit != null && q.requestsRemaining != null
     ? 1 - q.requestsRemaining / q.requestsLimit : null;
-  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens'))
-      || (requests != null && requests >= accountManager.thresholdFor('requests'))) {
+  if ((tokens != null && tokens >= accountManager.thresholdFor('tokens', account))
+      || (requests != null && requests >= accountManager.thresholdFor('requests', account))) {
     resets.push(q.resetsAt);
   }
+
+  // A usage cap (`accounts[].maxUsage`) holds the account out as a threshold
+  // does, and can bind below every threshold: each window at its cap names its
+  // reset, since the account frees only when the last of them rolls. A cap of
+  // 0 never lifts, so it names none.
+  /** @param {string} key @param {unknown} used */
+  const capped = (key, used) => {
+    const cap = accountManager.capFor(key, account);
+    return cap != null && cap > 0 && typeof used === 'number' && used >= cap;
+  };
+  if (capped('unified5h', q.unified5h)) resets.push(q.unified5hReset);
+  if (capped('unified7d', q.unified7d)) resets.push(q.unified7dReset);
+  if (bucket !== 'unified7d' && capped(bucket, q[bucket])) resets.push(q[`${bucket}Reset`]);
 
   return resets;
 }

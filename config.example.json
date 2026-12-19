@@ -26,6 +26,7 @@
   "synthesizeQuotaHeaders": false,
   "poolQuotaHeaders": false,
   "streamFailover": { "hops": 1, "retries": 0, "retryDelaySeconds": 5 },
+  "modelFallback": {},
   "distributeSessions": false,
   "compactBeforeSwitch": false,
   "persistSessionAffinity": false,
@@ -37,10 +38,13 @@
   "quotaProbeSeconds": 0,
   "quotaBarStretch": true,
   "autoUpdate": true,
+  "pnpmMinimumReleaseAge": "inherit",
+  "runStatusLine": false,
   "autoRedeemResets": false,
   "autoRedeemMinDaysToReset": 0,
   "autoRedeemMaxShare": 1,
   "autoRedeemMaxPerDay": 0,
+  "autoRedeemExpiringMinutes": 0,
   "expiryRouting": {
     "enabled": false,
     "tolerance": 1.5,
@@ -53,6 +57,10 @@
     "maxContextTokens": 150000,
     "cooldownMinutes": 60,
     "ask": false
+  },
+  "encryption": {
+    "enabled": false,
+    "keyCommand": ["/usr/bin/security", "find-generic-password", "-a", "teamclaude", "-s", "teamclaude-config-key", "-w"]
   },
   "accounts": [
     {
